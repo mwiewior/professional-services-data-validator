@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from datetime import datetime, timedelta
+import decimal
 import json
 import logging
 import random
@@ -22,6 +23,7 @@ from google.cloud import bigquery
 import ibis
 import ibis.expr.datatypes as dt
 import pandas
+import pyarrow
 import pytest
 
 # Import tabulate here because it is lazily loaded in pandas which fails when fakefs is in play.
@@ -960,3 +962,80 @@ def test_add_random_row_filter_composite_pk(module_under_test, monkeypatch):
     assert source_filter.left == ["k1", "k2"]
     # Target client (MSSQL) has dvt_tuple_in_supported = False, falling back to disjunctive OR-of-ANDs filter (ibis.or_)
     assert target_filter.expr == ibis.or_
+
+
+# --- a key column read exactly ----------------------------------------------------------------
+
+_ABOVE_2_53 = 2**53 + 1  # a float reads it as 2**53
+
+
+def _grouped_query(con, name, keys, key_type):
+    table = con.create_table(
+        name, pyarrow.table({"g": pyarrow.array(keys, key_type)}), overwrite=True
+    )
+    return table.group_by("g").aggregate(count=table.count())
+
+
+def test_an_integer_key_with_a_null_is_read_exactly():
+    """pandas has no NULL in an int64 column, so a client returns an integer key with a NULL as
+    floats, and group 2**53 + 1 matched group 2**53: DVT reads it as text and keeps Decimals.
+    """
+    from data_validation.data_validation import _exact_keys
+
+    con = ibis.duckdb.connect()
+    query = _grouped_query(con, "t", [_ABOVE_2_53, None], pyarrow.int64())
+
+    assert con.execute(query)["g"].dtype.kind == "f"  # the client's own read
+    df = _exact_keys(con, query, {"g"})
+
+    assert sorted(map(str, df["g"])) == [str(_ABOVE_2_53), "None"]
+    assert all(v is None or isinstance(v, decimal.Decimal) for v in df["g"])
+
+
+def test_an_integer_key_with_no_null_is_int64():
+    from data_validation.data_validation import _exact_keys
+
+    con = ibis.duckdb.connect()
+    query = _grouped_query(con, "t", [_ABOVE_2_53, 1], pyarrow.int64())
+
+    df = _exact_keys(con, query, {"g"})
+
+    assert df["g"].dtype == "int64"
+    assert sorted(df["g"]) == [1, _ABOVE_2_53]
+
+
+def test_a_whole_decimal_key_read_as_floats_with_a_null_is_read_exactly():
+    """A decimal key (Oracle's every NUMBER) comes back as the client gives it, unless the client
+    gave floats with a NULL and every value is whole: then its text twin's Decimals."""
+    from data_validation.data_validation import _exact_keys
+
+    class FloatClient:
+        """A client that reads a decimal column with a NULL as floats, as Oracle's does."""
+
+        def __init__(self, con):
+            self.con = con
+
+        def execute(self, query):
+            df = self.con.execute(query)
+            for c in df.columns:
+                if query.schema()[c].is_decimal():
+                    df[c] = pandas.Series(
+                        [None if v is None else float(v) for v in df[c]],
+                        dtype="float64",
+                    )
+            return df
+
+    con = ibis.duckdb.connect()
+    whole = con.sql(
+        f"SELECT CAST(g AS DECIMAL(38, 0)) AS g, 1 AS n FROM (VALUES ({_ABOVE_2_53}), (NULL)) v(g)"
+    )
+    fraction = con.sql(
+        "SELECT CAST(g AS DECIMAL(38, 1)) AS g FROM (VALUES (0.5), (NULL)) v(g)"
+    )
+
+    exact = _exact_keys(FloatClient(con), whole, {"g"})
+    kept = _exact_keys(FloatClient(con), fraction, {"g"})
+
+    assert sorted(map(str, exact["g"])) == [str(_ABOVE_2_53), "None"]
+    assert list(exact.columns) == ["g", "n"]  # the text twin stays out
+    assert kept["g"].dtype == "float64"

@@ -19,6 +19,7 @@ import logging
 import numpy
 import pandas
 import pandas.testing
+import pyarrow
 import pytest
 
 from freezegun import freeze_time
@@ -1383,3 +1384,158 @@ def test_the_comparison_engine_writes_floats_and_decimals_as_ibis_7_did(module_u
     )
 
     assert sorted(report[consts.SOURCE_AGG_VALUE]) == ["10.0", "2.5"]
+
+
+# --- the comparison engine's DECIMAL limits: DuckDB holds at most 38 digits -------------------
+
+
+def _column_metadata(names, column="id", keys=()):
+    return metadata.RunMetadata(
+        validations={
+            n: metadata.ValidationMetadata(
+                validation_type="Column",
+                aggregation_type=n.split("__")[0],
+                source_table_schema="S",
+                source_table_name="T",
+                target_table_schema="s",
+                target_table_name="t",
+                source_column_name=None if n == "count" else column,
+                target_column_name=None if n == "count" else column,
+                primary_keys=list(keys),
+                num_random_rows=None,
+                threshold=0.0,
+            )
+            for n in names
+        }
+    )
+
+
+def _arrow_side(columns: dict) -> pandas.DataFrame:
+    """A side's results as a client returns them through Arrow (BigQuery's Storage Read API)."""
+    return pyarrow.table(columns).to_pandas()
+
+
+def _wide(values):
+    """BigQuery's BIGNUMERIC as its Storage Read API returns it: Decimal256 at scale 38."""
+    return pyarrow.array(
+        [None if v is None else decimal.Decimal(v) for v in values],
+        pyarrow.decimal256(76, 38),
+    )
+
+
+def _statuses(report) -> dict:
+    return dict(zip(report[consts.VALIDATION_NAME], report[consts.VALIDATION_STATUS]))
+
+
+_AGGS = ["sum__id", "min__id", "max__id"]
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (["630", "10", "410"], dict.fromkeys(_AGGS, consts.VALIDATION_STATUS_SUCCESS)),
+        (
+            ["631", "10", "410"],
+            dict.fromkeys(_AGGS, consts.VALIDATION_STATUS_SUCCESS)
+            | {"sum__id": consts.VALIDATION_STATUS_FAIL},
+        ),
+    ],
+)
+def test_a_bignumeric_at_scale_38_compares(module_under_test, target, expected):
+    """BigQuery returns a BIGNUMERIC's whole number 630 as 630 with 38 zero decimals, 41 digits,
+    which DuckDB refused ("Unsupported Internal Arrow Type for Decimal"): the combiner rescales
+    it, and keeps room for the integer side's whole digits."""
+    source = pandas.DataFrame({"sum__id": [630], "min__id": [10], "max__id": [410]})
+    target_df = _arrow_side(
+        {n: _wide([v]) for n, v in zip(_AGGS, target)}
+        | {"count__id": pyarrow.array([3], pyarrow.int64())}
+    ).drop(columns="count__id")
+
+    report = module_under_test.generate_report(
+        _column_metadata(_AGGS), source, target_df
+    )
+
+    assert _statuses(report) == expected
+
+
+def test_narrowed_rescales_to_the_fewest_decimals_that_keep_every_value(
+    module_under_test,
+):
+    df = _arrow_side({"c": _wide(["210", "7.5", None])})
+
+    out = module_under_test._narrowed(df, df.iloc[0:0, 0:0])
+
+    assert [str(v) for v in out["c"].dropna()] == ["210.0", "7.5"]
+
+
+def test_narrowed_keeps_room_for_the_other_sides_whole_digits(module_under_test):
+    """DuckDB casts an integer side to the decimal side's DECIMAL to subtract them: 630 fits no
+    DECIMAL(38, 38), so a value below 1 with 38 decimals becomes a float beside it."""
+    below_1 = "0." + "1" * 38
+    df = _arrow_side({"c": _wide([below_1])})
+
+    alone = module_under_test._narrowed(df, df.iloc[0:0, 0:0])
+    beside = module_under_test._narrowed(df, pandas.DataFrame({"c": [630]}))
+
+    assert alone is df
+    assert isinstance(beside["c"][0], float)
+
+
+def test_narrowed_keeps_a_column_duckdb_holds(module_under_test):
+    df = pandas.DataFrame({"c": [decimal.Decimal("1.50"), decimal.Decimal("2")]})
+
+    assert module_under_test._narrowed(df, df) is df
+
+
+def _grouped(module_under_test, source, target):
+    report = module_under_test.generate_report(
+        _column_metadata(["count"]), source, target, join_on_fields=("g",)
+    )
+    cells = report[
+        [consts.VALIDATION_STATUS, consts.SOURCE_AGG_VALUE, consts.TARGET_AGG_VALUE]
+    ].astype(str)
+    return sorted(cells.values.tolist())
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        pandas.DataFrame({"g": [631], "count": [3]}),
+        pandas.DataFrame({"g": [631.0], "count": [3]}),
+        pandas.DataFrame({"g": pandas.Series([None], dtype=object), "count": [3]}),
+        pandas.DataFrame(
+            {
+                "g": pandas.Series([], dtype=object),
+                "count": pandas.Series([], dtype="int64"),
+            }
+        ),
+    ],
+)
+def test_a_decimal_group_meeting_no_shared_group_fails_rather_than_errors(
+    module_under_test, target
+):
+    """With no group on both sides the differences table has no rows, and a side with no rows or
+    only NULL groups has a column of only NULLs: such a column was text, and ibis can't join a
+    DECIMAL group column with a text one."""
+    source = pandas.DataFrame({"g": [decimal.Decimal("630")], "count": [3]})
+
+    out = _grouped(module_under_test, source, target)
+
+    assert [row[0] for row in out] == [consts.VALIDATION_STATUS_FAIL] * len(out)
+    assert ["fail", "3", "None"] in out
+
+
+def test_a_decimal_group_with_a_null_compares(module_under_test):
+    """ibis maps each value of a column of Decimals to a Decimal itself, and Decimal(None)
+    raised: such a column goes to DuckDB through Arrow."""
+    groups = [decimal.Decimal("630"), None]
+    source = pandas.DataFrame(
+        {"g": pandas.Series(groups, dtype=object), "count": [3, 1]}
+    )
+    target = pandas.DataFrame(
+        {"g": pandas.Series(groups, dtype=object), "count": [3, 1]}
+    )
+
+    out = _grouped(module_under_test, source, target)
+
+    assert out == [["success", "1", "1"], ["success", "3", "3"]]
