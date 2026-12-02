@@ -20,7 +20,6 @@ and as hashes of text. ibis 12 compiles an operation `Op` with its compiler's `v
 rule below is such a method, added to (or wrapping) the compiler of the engine it is for.
 """
 
-import string
 from typing import Union
 
 import ibis.expr.datatypes as dt
@@ -211,14 +210,10 @@ def _oracle_epoch_seconds(self, op, *, arg):
 
 
 def _whitespace(self):
-    """Every whitespace character, as Python's str.rstrip() strips: a space and CHR()s, since
-    not every engine reads escapes in a literal."""
-    chars = sge.convert(" ")
-    for c in string.whitespace.replace(" ", ""):
-        # CHR as a plain call: sqlglot's own Chr expression changes shape between releases
-        chr_ = sge.Anonymous(this="CHR", expressions=[sge.convert(ord(c))])
-        chars = sge.DPipe(this=chars, expression=chr_, safe=True)
-    return chars
+    """What DVT's row hash trims from a value's end before it hashes it: a blank only, as Oracle's
+    CHAR padding needs. A trailing tab or newline is part of the value, so a value that gained or
+    lost one hashes differently."""
+    return sge.convert(" ")
 
 
 def _whitespace_rstrip_chars(self, op, *, arg):
@@ -226,6 +221,9 @@ def _whitespace_rstrip_chars(self, op, *, arg):
 
 
 _oracle_whitespace_rstrip = _whitespace_rstrip_chars
+# ibis's own RStrip trims every whitespace character (BigQuery, PostgreSQL, DuckDB and every other
+# engine that keeps ibis's base rule): theirs trims a blank only too
+_method(SQLGlotCompiler, "RStrip", _whitespace_rstrip_chars)
 
 
 def _spark_whitespace_rstrip(self, op, *, arg):

@@ -121,12 +121,19 @@ EPOCH_SECONDS = {
     "mssql": "cast(datediff_big(s, cast('1970-01-01 00:00:00' as datetime2), cast(t0.ts as datetime2)) as bigint)",
 }
 
+# DVT's row hash trims a blank only, as Oracle's CHAR padding needs: a trailing tab or newline is
+# part of the value
 RSTRIP = {
-    "oracle": "rtrim(t0.s, ' ' || chr(9) || chr(10) || chr(13) || chr(11) || chr(12))",
-    "impala": "trim(trailing ' ' || chr(9) || chr(10) || chr(13) || chr(11) || chr(12) from t0.s)",
-    "databricks": "trim(trailing ' ' || chr(9) || chr(10) || chr(13) || chr(11) || chr(12) from t0.s)",
+    "oracle": "rtrim(t0.s, ' ')",
+    "impala": "trim(trailing ' ' from t0.s)",
+    "databricks": "trim(trailing ' ' from t0.s)",
     "mssql": "rtrim(convert(nvarchar(max), t0.s))",
-    "pyspark": "trim(trailing ' ' || chr(9) || chr(10) || chr(13) || chr(11) || chr(12) from t0.s)",
+    "pyspark": "trim(trailing ' ' from t0.s)",
+    "snowflake": "rtrim(t0.s, ' ')",
+    "bigquery": "rtrim(t0.s, ' ')",
+    "postgres": "trim(trailing ' ' from t0.s)",
+    "duckdb": "rtrim(t0.s, ' ')",
+    "trino": "trim(trailing ' ' from t0.s)",
 }
 
 
@@ -156,8 +163,19 @@ def test_epoch_seconds(dialect, fragment):
 
 
 @pytest.mark.parametrize("dialect,fragment", RSTRIP.items())
-def test_rstrip_strips_every_whitespace_character(dialect, fragment):
-    assert _norm(fragment) in _sql(TABLE.s.rstrip().name("x"), dialect)
+def test_rstrip_trims_a_blank_only(dialect, fragment):
+    raw = str(ibis.to_sql(TABLE.s.rstrip().name("x"), dialect=dialect))
+    assert _norm(fragment) in _norm(raw)
+    # no other whitespace character, as a literal, an escape or a CHR()
+    assert "\t" not in raw and "\\t" not in raw and "chr(" not in raw.lower()
+
+
+def test_rstrip_keeps_a_trailing_tab_or_newline_on_duckdb():
+    """A value that gained a trailing tab or newline differs from the one without: only its
+    trailing blanks go."""
+    con = ibis.duckdb.connect()
+    t = con.create_table("t", {"s": ["a  ", "a\t", "a\n ", "a"]})
+    assert list(con.execute(t.s.rstrip().name("x"))) == ["a", "a\t", "a\n", "a"]
 
 
 @pytest.mark.parametrize("dialect", ["bigquery", "impala", "databricks", "pyspark"])
