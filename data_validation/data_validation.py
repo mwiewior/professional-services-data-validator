@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import decimal
 import json
 import logging
 import warnings
@@ -450,16 +451,20 @@ class DataValidation(object):
                 executor.submit(
                     util.timed_call,
                     "Source query",
-                    self.config_manager.source_client.execute,
+                    _exact_keys,
+                    self.config_manager.source_client,
                     source_query,
+                    join_on_fields,
                 )
             )
             futures.append(
                 executor.submit(
                     util.timed_call,
                     "Target query",
-                    self.config_manager.target_client.execute,
+                    _exact_keys,
+                    self.config_manager.target_client,
                     target_query,
+                    join_on_fields,
                 )
             )
             source_df = util.dates_as_dates(futures[0].result(), source_query)
@@ -506,3 +511,51 @@ class DataValidation(object):
                 rsuffix=consts.OUTPUT_SUFFIX,
             )
         return df
+
+
+def _exact_keys(client, query, keys) -> pandas.DataFrame:
+    """`client`'s results of `query`, with each integer key column exact (axis #1290). pandas has
+    no NULL in an int64 column, so a client turns an integer column with a NULL into floats
+    (Arrow's to_pandas, pandas' from_records), and a float holds no integer above 2**53 exactly:
+    group 2**53 + 1 then matches group 2**53. The query sends such a key as text, and it comes
+    back as int64 when it has no NULL and fits one, else as Decimals, which the combiner keeps
+    exact.
+
+    A decimal key (Oracle's every NUMBER, axis #1296) comes back as the client gives it, with a
+    text twin beside it: where the client gave floats with a NULL and every value is whole, the
+    twin's Decimals replace the floats. Any other decimal key keeps the client's types."""
+    schema = query.schema()
+    ints = sorted(k for k in keys if k in schema and schema[k].is_integer())
+    twins = {k: _twin(k, schema) for k in sorted(keys) if k in schema and schema[k].is_decimal()}
+    if not ints and not twins:
+        return client.execute(query)
+    df = client.execute(
+        query.mutate(
+            **{k: query[k].cast("string") for k in ints},
+            **{twin: query[k].cast("string") for k, twin in twins.items()},
+        )
+    )
+    for k in ints:
+        values = [None if pandas.isna(v) else int(v) for v in df[k]]
+        if None not in values and all(-(2**63) <= v < 2**63 for v in values):
+            df[k] = pandas.Series(values, index=df.index, dtype="int64")
+        else:
+            df[k] = pandas.Series(
+                [None if v is None else decimal.Decimal(v) for v in values],
+                index=df.index,
+                dtype=object,
+            )
+    for k, twin in twins.items():
+        values = [None if pandas.isna(v) else decimal.Decimal(v) for v in df.pop(twin)]
+        whole = all(v is None or v == v.to_integral_value() for v in values)
+        if df[k].dtype.kind == "f" and None in values and whole:
+            df[k] = pandas.Series(values, index=df.index, dtype=object)
+    return df
+
+
+def _twin(key, schema) -> str:
+    """A column name for `key`'s text twin that `schema` doesn't hold."""
+    name = f"{key}__axis_text"
+    while name in schema:
+        name += "_"
+    return name

@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 import ibis
 import ibis.expr.datatypes as dt
 import pandas
+import pyarrow
 
 from data_validation import clients, consts, util
 
@@ -192,11 +193,12 @@ def _generate_report_slice(
     # the two sides' results are compared in an in-memory DuckDB (ibis 10 removed its pandas
     # backend)
     client = clients.in_memory_duckdb()
-    source = client.create_table(
-        consts.RESULT_TYPE_SOURCE, _typed(_with_decimal_text(source_df))
-    )
-    target = client.create_table(
-        consts.RESULT_TYPE_TARGET, _typed(_with_decimal_text(target_df))
+    source, target = _keys_alike(
+        _table(client, consts.RESULT_TYPE_SOURCE, _with_decimal_text(_narrowed(source_df, target_df))),
+        _table(client, consts.RESULT_TYPE_TARGET, _with_decimal_text(_narrowed(target_df, source_df))),
+        source_df,
+        target_df,
+        join_on_fields,
     )
 
     differences_pivot = _calculate_differences(
@@ -215,10 +217,10 @@ def _generate_report_slice(
     target_pivot_df = util.dates_as_dates(client.execute(target_pivot), target_pivot)
 
     joined = _join_pivots(
-        client.create_table(consts.RESULT_TYPE_SOURCE, _typed(source_pivot_df), overwrite=True),
-        client.create_table(consts.RESULT_TYPE_TARGET, _typed(target_pivot_df), overwrite=True),
-        client.create_table(
-            consts.RESULT_TYPE_DIFFERENCES, _typed(differences_df), overwrite=True
+        _as_typed(client, consts.RESULT_TYPE_SOURCE, source_pivot_df, source_pivot, join_on_fields),
+        _as_typed(client, consts.RESULT_TYPE_TARGET, target_pivot_df, target_pivot, join_on_fields),
+        _as_typed(
+            client, consts.RESULT_TYPE_DIFFERENCES, differences_df, differences_pivot, join_on_fields
         ),
         join_on_fields,
     )
@@ -244,6 +246,114 @@ def _generate_report_slice(
 
 # the suffix of a column's text twin (`_with_decimal_text`)
 _TEXT = "__dvt_text"
+
+
+# DuckDB's widest DECIMAL (axis #1190)
+_DUCKDB_DIGITS = 38
+
+
+def _digits(value: decimal.Decimal) -> tuple[int, int]:
+    """(whole digits, decimals) of `value` as it is written: 210.00 is (3, 2), 0.05 is (0, 2)."""
+    _sign, digits, exponent = value.as_tuple()
+    if not isinstance(exponent, int):  # NaN or an infinity
+        return 0, 0
+    return max(0, len(digits) + exponent), max(0, -exponent)
+
+
+def _other_whole(other: pandas.DataFrame, column: str) -> int:
+    """The most whole digits a value of `column` has on the other side (axis #1254). DuckDB casts
+    an integer side to the decimal side's DECIMAL to subtract them, so the decimal side keeps room
+    for its digits: 630 doesn't fit a DECIMAL(38, 38). 0 when the other side has no such column."""
+    if column not in other.columns:
+        return 0
+    values = other[column]
+    if values.dtype.kind in "iu":
+        return max((len(str(abs(int(v)))) for v in values.dropna()), default=0)
+    if values.dtype == object:
+        decimals = [v for v in values if isinstance(v, decimal.Decimal)]
+        return max((_digits(v)[0] for v in decimals), default=0)
+    return 0
+
+
+def _narrowed(df: pandas.DataFrame, other: pandas.DataFrame) -> pandas.DataFrame:
+    """`df` with each column of Decimals DuckDB can't hold at their scale rescaled to the fewest
+    decimals that keep every value exact, or as a float when even that needs more than 38 digits
+    (axis #1190). BigQuery returns a BIGNUMERIC as Arrow's Decimal256 at scale 38, so a whole
+    number 210 arrives as 210.000...0 (41 digits), past DuckDB's 38. The whole digits count the
+    `other` side's values too, which DuckDB casts to this side's type (`_other_whole`). A column
+    DuckDB holds as it is stays as it is."""
+    changed = {}
+    for c in df.columns:
+        if df[c].dtype != object:
+            continue
+        values = [v for v in df[c] if isinstance(v, decimal.Decimal)]
+        if not values:
+            continue
+        room = _other_whole(other, c)
+        whole, scale = (max(n) for n in zip(*(_digits(v) for v in values)))
+        if max(whole, room) + scale <= _DUCKDB_DIGITS:
+            continue
+        # normalize() rounds to its context's precision: 28 digits by default
+        wide = decimal.Context(prec=2 * _DUCKDB_DIGITS + 4)
+        whole, scale = (max(n) for n in zip(*(_digits(v.normalize(wide)) for v in values)))
+        whole = max(whole, room)
+        if whole + scale > _DUCKDB_DIGITS:
+            # no DECIMAL of DuckDB holds it: a float, as the column check's difference reads
+            # every decimal anyway (`_calculate_difference`)
+            changed[c] = df[c].map(
+                lambda v: float(v) if isinstance(v, decimal.Decimal) else v
+            )
+            continue
+        step, exact = decimal.Decimal(1).scaleb(-scale), decimal.Context(prec=whole + scale)
+        changed[c] = df[c].map(
+            lambda v: v.quantize(step, context=exact) if isinstance(v, decimal.Decimal) else v
+        )
+    return df.assign(**changed) if changed else df
+
+
+def _as_typed(client, name: str, df: pandas.DataFrame, expr: "IbisTable", keys: tuple):
+    """`df`, the result of `expr`, as a table whose group columns, `keys`, keep `expr`'s types
+    (axis #1283). `_typed` makes a column of only NULLs text, and a frame with no rows has only
+    such columns: the differences of two sides that share no group. `_join_pivots` then joins
+    that text key with the other side's DECIMAL one, which ibis can't compare."""
+    table = _table(client, name, df, overwrite=True)
+    types = expr.schema()
+    casts = {k: table[k].cast(types[k]) for k in keys if table[k].type() != types[k]}
+    return table.mutate(**casts) if casts else table
+
+
+def _table(client, name: str, df: pandas.DataFrame, overwrite: bool = False):
+    """`df` as a DuckDB table, through Arrow when a column of Decimals holds a NULL (axis #1289):
+    ibis maps each value of such a column to a Decimal itself, and `Decimal(None)` raises."""
+    df = _typed(df)
+    if any(_decimal_with_null(df[c]) for c in df.columns):
+        df = pyarrow.Table.from_pandas(df, preserve_index=False)
+    return client.create_table(name, df, overwrite=overwrite)
+
+
+def _decimal_with_null(values: pandas.Series) -> bool:
+    return (
+        values.dtype == object
+        and bool(values.isna().any())
+        and any(isinstance(v, decimal.Decimal) for v in values)
+    )
+
+
+def _keys_alike(source, target, source_df, target_df, keys: tuple):
+    """`source` and `target` with a group column of only NULLs on one side (or of a side with no
+    rows) typed as the other side's (axis #1289). `_typed` makes such a column text, and
+    `_calculate_differences` joins it with the other side's, which ibis can't do for a DECIMAL.
+    Its NULLs stay NULLs whatever their type."""
+
+    def like(table, df, other):
+        casts = {
+            k: table[k].cast(other[k].type())
+            for k in keys
+            if df[k].isna().all() and table[k].type() != other[k].type()
+        }
+        return table.mutate(**casts) if casts else table
+
+    return like(source, source_df, target), like(target, target_df, source)
 
 
 def _with_decimal_text(df: pandas.DataFrame) -> pandas.DataFrame:
